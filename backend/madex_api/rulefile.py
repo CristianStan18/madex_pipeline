@@ -1,0 +1,249 @@
+"""Rule files: how a rule leaves Python and runs in MetaTrader.
+
+MADEX_RuleEA.mq5 trades whatever rule file it is given. Parsing the rule
+language a second time in MQL5 would mean two parsers to keep in step, so
+Python, where the parser is tested, compiles each rule into a short stack
+program and the EA only runs it:
+
+    ema(20) - ema(20)[2] >= 0.2 * atr
+    ->  s0@0 s0@2 - #0.2 s1@0 * ge          (s0 = ema(20), s1 = atr)
+
+Tokens, read left to right:
+    sK@S   push series K, S bars back from the signal bar
+    #X     push the number X
+    + - * /  neg      arithmetic (division by zero is "missing")
+    lt le gt ge       compare; false when either side is missing
+    and or not        logic
+
+cross_above / cross_below are written out as plain comparisons over the bars
+they cover, so the EA needs no special case for them.
+
+The file also carries the exit, session, spread gate and daily cap, and the
+experiment's result, so a forward test always says what it is testing and
+what the backtest expected.
+"""
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from typing import Optional
+
+import numpy as np
+
+from . import experiments, rules
+
+VERSION = 1
+BASELINE_LONG = "ema(20) - ema(20)[2] >= 0.2 * atr and close - open >= 0.4 * atr"
+BASELINE_SHORT = "ema(20) - ema(20)[2] <= -0.2 * atr and close - open <= -0.4 * atr"
+
+_CMP = {"<": "lt", "<=": "le", ">": "gt", ">=": "ge"}
+
+
+class Compiler:
+    def __init__(self):
+        self.series: list[tuple] = []         # (name, args), in order of first use
+        self.max_shift = 0
+
+    def _ser(self, s: rules.Series, extra: int) -> str:
+        key = (s.name, tuple(s.args))
+        if key not in self.series:
+            self.series.append(key)
+        shift = s.shift + extra
+        self.max_shift = max(self.max_shift, shift)
+        return f"s{self.series.index(key)}@{shift}"
+
+    def value(self, node, k: int = 0) -> list[str]:
+        if isinstance(node, rules.Num):
+            return [f"#{node.value!r}"]
+        if isinstance(node, rules.Series):
+            return [self._ser(node, k)]
+        if isinstance(node, rules.Neg):
+            return self.value(node.x, k) + ["neg"]
+        if isinstance(node, rules.BinOp):
+            return self.value(node.a, k) + self.value(node.b, k) + [node.op]
+        raise rules.RuleError("expected a number expression")
+
+    def truth(self, node, k: int = 0) -> list[str]:
+        if isinstance(node, rules.Compare):
+            return self.value(node.a, k) + self.value(node.b, k) + [_CMP[node.op]]
+        if isinstance(node, rules.Cross):
+            # below: a < b on bar j, and a >= b on the bar before; any j in the window
+            now, before = ("lt", "ge") if node.kind == "below" else ("gt", "le")
+            out = []
+            for j in range(k, k + node.within):
+                term = (self.value(node.a, j) + self.value(node.b, j) + [now] +
+                        self.value(node.a, j + 1) + self.value(node.b, j + 1) + [before, "and"])
+                out += term + (["or"] if out else [])
+            return out
+        if isinstance(node, rules.Logic):
+            out = self.truth(node.items[0], k)
+            for x in node.items[1:]:
+                out += self.truth(x, k) + [node.op]
+            return out
+        if isinstance(node, rules.Not):
+            return self.truth(node.x, k) + ["not"]
+        raise rules.RuleError("expected a condition")
+
+    def compile(self, text: Optional[str]) -> list[str]:
+        return self.truth(rules.parse(text)) if text and text.strip() else []
+
+
+def _need(name: str, args: tuple) -> int:
+    """Bars of history a series needs before its value is settled. Recursive
+    averages are run over a window this long, so the start of the window
+    has decayed to nothing (below about 1e-8 of its weight)."""
+    if name == "ema":
+        return 10 * (args[0] + 1)
+    if name in ("sma", "highest", "lowest"):
+        return args[0]
+    if name == "atr" and args:
+        return args[0] + 1
+    if name == "rsi":
+        return 20 * args[0] + 1
+    if name == "adx":
+        return 40 * args[0] + 1
+    if name == "macd":
+        return 10 * (max(args) + 1)
+    if name in ("macd_signal", "macd_hist"):
+        return 10 * (max(args[:2]) + 1) + 10 * (args[2] + 1)
+    return 1
+
+
+def window(c: Compiler) -> int:
+    need = max([_need(n, a) for n, a in c.series] or [1])
+    return int(min(60000, max(300, need + c.max_shift + 2)))
+
+
+def _clean(v) -> str:
+    return " ".join(str(v).split()) if v is not None else ""
+
+
+def build(spec: experiments.SignalSpec, tag: str, meta: Optional[dict] = None) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,24}", tag):
+        raise ValueError("tag must be 1 to 24 letters, digits or dashes")
+    c = Compiler()
+    pl, ps = c.compile(spec.long), c.compile(spec.short)
+    if not pl and not ps:
+        raise ValueError("the rule has neither a long nor a short side")
+    lines = [f"# MADEX rule file, read by MADEX_RuleEA.mq5. Generated by the MADEX backend; do not edit",
+             f"# the program lines by hand: they are compiled from the rules above them.",
+             f"MADEX_RULE={VERSION}", f"tag={tag}", f"name={_clean(spec.name)}"]
+    for k, v in (meta or {}).items():
+        lines.append(f"{k}={_clean(v)}")
+    ex = spec.exit
+    lines += [f"long={_clean(spec.long)}", f"short={_clean(spec.short)}",
+              f"tp_atr={ex.tp_atr!r}", f"sl_atr={ex.sl_atr!r}", f"max_bars={ex.max_bars}",
+              f"session_start={spec.session_start}", f"session_end={spec.session_end}",
+              f"max_spread_atr={spec.max_spread_atr!r}", f"max_trades_day={spec.max_trades_day or 0}",
+              f"window={window(c)}",
+              "series=" + ";".join(n + (":" + ",".join(str(a) for a in args) if args else "")
+                                  for n, args in c.series),
+              "program_long=" + " ".join(pl), "program_short=" + " ".join(ps)]
+    # Windows line ends: MQL5's FileReadString reads text files line by line up to "\r\n".
+    return "\r\n".join(lines) + "\r\n"
+
+
+def parse(text: str) -> dict:
+    """Read a rule file back (used by tests and to show a file's contents)."""
+    out = {}
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        k, _, v = line.partition("=")
+        out[k.strip()] = v.strip()
+    return out
+
+
+def baseline_spec(max_trades_day: int = 15) -> experiments.SignalSpec:
+    return experiments.SignalSpec(name="baseline (the live EA's own rule)", long=BASELINE_LONG,
+                                  short=BASELINE_SHORT, max_trades_day=max_trades_day)
+
+
+def for_baseline(max_trades_day: int = 15) -> tuple[str, str]:
+    text = build(baseline_spec(max_trades_day), "baseline",
+                 dict(purpose="parity check: run beside MADEX_BaselineEA; the trades should be the same"))
+    return "baseline.rule", text
+
+
+def for_experiment(conn: sqlite3.Connection, exp_id: int, max_trades_day: Optional[int] = None) -> tuple[str, str]:
+    x = experiments.get(conn, exp_id)
+    if x is None:
+        raise LookupError("no such experiment")
+    if x["kind"] != "signal":
+        raise PermissionError("only research signals can be exported: an optimisation filter reads features "
+                              "the rule language does not have")
+    spec = experiments.SignalSpec(**x["spec"])
+    if max_trades_day is not None:
+        spec = spec.model_copy(update=dict(max_trades_day=max_trades_day or None))
+    dev = (x["dev"] or {}).get("standalone") or {}
+    hold = (x["holdout"] or {}).get("standalone") or {}
+    meta = dict(experiment=x["id"], dataset=(x["dataset"] or {}).get("file", ""),
+                verdict=x["verdict"] or "", dev_trades=dev.get("trades", ""),
+                dev_pts_per_trade=dev.get("per_trade_pts", ""),
+                holdout=("" if x["holdout"] is None else ("held" if x["holdout"]["held"] else "failed")),
+                holdout_pts_per_trade=hold.get("per_trade_pts", ""))
+    return f"E{x['id']}.rule", build(spec, f"E{x['id']}", meta)
+
+
+# ------------------------------------------------- reference stack machine
+def run_program(ds: dict, series: list[tuple], tokens: list[str]) -> np.ndarray:
+    """Evaluate a compiled program over a whole dataset, the way the EA does
+    on each bar. Used by the tests to prove the compiled program and the rule
+    give the same signal on every bar."""
+    ev = rules.Evaluator(ds)
+    n = ds["n"]
+    st: list[tuple] = []
+    for t in tokens:
+        if t[0] == "s" and "@" in t:
+            k, sh = t[1:].split("@")
+            name, args = series[int(k)]
+            v = ev.series(rules.Series(name, tuple(args), int(sh))).astype(float)
+            st.append((v, ~np.isnan(v)))
+        elif t == "neg":
+            v, ok = st.pop()
+            st.append((-v, ok))
+        elif t[0] == "#":
+            st.append((np.full(n, float(t[1:])), np.ones(n, bool)))
+        elif t in "+-*/":
+            (b, ob), (a, oa) = st.pop(), st.pop()
+            with np.errstate(all="ignore"):
+                if t == "/":
+                    st.append((np.where(b != 0, a / np.where(b != 0, b, 1), 0), oa & ob & (b != 0)))
+                else:
+                    st.append(({"+": a + b, "-": a - b, "*": a * b}[t], oa & ob))
+        elif t in ("lt", "le", "gt", "ge"):
+            (b, ob), (a, oa) = st.pop(), st.pop()
+            with np.errstate(invalid="ignore"):
+                r = {"lt": a < b, "le": a <= b, "gt": a > b, "ge": a >= b}[t] & oa & ob
+            st.append((r.astype(float), np.ones(n, bool)))
+        elif t in ("and", "or"):
+            (b, _), (a, _) = st.pop(), st.pop()
+            r = (a > 0) & (b > 0) if t == "and" else (a > 0) | (b > 0)
+            st.append((r.astype(float), np.ones(n, bool)))
+        elif t == "not":
+            a, _ = st.pop()
+            st.append(((a <= 0).astype(float), np.ones(n, bool)))
+        else:
+            raise ValueError(f"unknown token {t}")
+    assert len(st) == 1
+    return st[0][0] > 0
+
+
+# ------------------------------------------------------ forward expectation
+def expectation(conn: sqlite3.Connection, source: str) -> dict:
+    """For a forward run named fwd-E<id> (or its tester run): the experiment
+    behind it and what the backtest found, to set the forward results against."""
+    m = re.fullmatch(r"(?:tester-)?fwd-E(\d+)", source)
+    if not m:
+        return dict(source=source, experiment=None)
+    x = experiments.get(conn, int(m.group(1)))
+    if x is None:
+        return dict(source=source, experiment=None)
+    pick = lambda d: {k: d.get(k) for k in ("trades", "per_trade_pts", "win_rate", "profit_factor")}
+    dev = (x["dev"] or {}).get("standalone") or {}
+    hold = (x["holdout"] or {}).get("standalone")
+    return dict(source=source, experiment=x["id"], name=x["name"], verdict=x["verdict"],
+                long=x["spec"].get("long"), short=x["spec"].get("short"),
+                dev=pick(dev), holdout=pick(hold) if hold else None,
+                holdout_held=None if x["holdout"] is None else x["holdout"]["held"])

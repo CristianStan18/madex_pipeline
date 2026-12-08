@@ -1,0 +1,11 @@
+# The dashboard listens on this machine only. To view it from another
+# device, use an SSH tunnel or a VPN; do not change this to 0.0.0.0.
+[server]
+address = "localhost"
+headless = true
+
+[client]
+toolbarMode = "minimal"
+
+[browser]
+gatherUsageStats = false
